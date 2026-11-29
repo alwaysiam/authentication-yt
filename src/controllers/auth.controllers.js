@@ -1,6 +1,9 @@
 import config from "../config/config.js";
 import UserModel from "../models/User.Model.js";
-import jwt, { decode } from "jsonwebtoken";
+import jwt from "jsonwebtoken";
+import sessionModel from "../models/session.model.js";
+import { hash } from "bcrypt";
+import crypto from "crypto";
 
 async function register(req, res) {
 	const { name, email, password } = req.body;
@@ -21,13 +24,24 @@ async function register(req, res) {
 		password,
 	});
 
-	const accessToken = jwt.sign({ id: user._id }, config.JWT_KEY, {
-		expiresIn: "15m",
-	});
-
 	const refreshToken = jwt.sign({ id: user._id }, config.JWT_KEY, {
 		expiresIn: "7d",
 	});
+
+	const session = await sessionModel.create({
+		user: user._id,
+		refreshToken,
+		ip: req.ip,
+		userAgent: req.headers["user-agent"],
+	});
+
+	const accessToken = jwt.sign(
+		{ id: user._id, sessionId: session._id },
+		config.JWT_KEY,
+		{
+			expiresIn: "15m",
+		},
+	);
 
 	res.cookie("refreshToken", refreshToken, {
 		httpOnly: true,
@@ -79,6 +93,17 @@ async function refreshToken(req, res) {
 
 	const decoded = jwt.verify(refreshToken, config.JWT_KEY);
 
+	const session = await sessionModel.findOne({
+		refreshToken,
+		revoked: false,
+	});
+
+	if (!session) {
+		return res.status(401).json({
+			message: "Invalid refresh token",
+		});
+	}
+
 	const accessToken = jwt.sign(
 		{
 			id: decoded.id,
@@ -99,6 +124,14 @@ async function refreshToken(req, res) {
 		},
 	);
 
+	const newRefreshTokenHash = crypto
+		.createHash("sha256")
+		.update(newRefreshToken)
+		.digest("hex");
+
+	session.refreshToken = newRefreshTokenHash;
+	await session.save();
+
 	res.cookie("refreshToken", newRefreshToken, {
 		httpOnly: true,
 		secure: true,
@@ -111,4 +144,36 @@ async function refreshToken(req, res) {
 	});
 }
 
-export { register, getMe, refreshToken };
+async function logout(req, res) {
+	const refreshToken = req.cookies.refreshToken;
+
+	if (!refreshToken) {
+		return res.status(400).json({
+			message: "Refresh token not found.",
+		});
+	}
+
+	// const refreshToken = await hash(refreshTokenGet, 10);
+
+	const session = await sessionModel.findOne({
+		refreshToken,
+		revoked: false,
+	});
+
+	if (!session) {
+		return res.status(400).json({
+			message: "Invalid refresh token",
+		});
+	}
+
+	session.revoked = true;
+	await session.save();
+
+	res.clearCookie("refreshToken");
+
+	res.status(200).json({
+		message: "Logged out successfully",
+	});
+}
+
+export { register, getMe, refreshToken, logout };
